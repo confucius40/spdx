@@ -2,14 +2,13 @@
 
 module Main where
 
-import Control.Exception (try)
 import Data.Aeson
-import qualified Data.ByteString.Lazy as BL
+import qualified Data.ByteString as BS
 import qualified Data.Char as C
 import Data.List (isInfixOf)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
-import qualified Data.Text.IO as TIO
+import qualified Data.Text.Encoding as TE
 import Network.HTTP.Simple
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure)
@@ -30,44 +29,48 @@ instance FromJSON License where
             <*> o .: "name"
             <*> o .: "detailsUrl"
 
+data LicenseList = LicenseList
+    { licenses :: [License]
+    } deriving (Show)
+
+instance FromJSON LicenseList where
+    parseJSON = withObject "LicenseList" $ \o ->
+        LicenseList <$> o .: "licenses"
+
 listUrl :: String
 listUrl =
     "https://raw.githubusercontent.com/spdx/license-list-data/main/json/licenses.json"
 
-licenseUrlFor :: String -> String
-licenseUrlFor ident =
+licenseTextUrl :: String -> String
+licenseTextUrl ident =
     "https://raw.githubusercontent.com/spdx/license-list-data/main/text/"
         ++ ident
         ++ ".txt"
 
 fetch :: String -> IO String
 fetch ident = do
-    request <- parseRequest (licenseUrlFor ident)
+    request <- parseRequest (licenseTextUrl ident)
     response <- httpBS request
-    pure $ showResponseBody response
+    pure $ T.unpack $ TE.decodeUtf8 $ getResponseBody response
 
-showResponseBody :: Response BL.ByteString -> String
-showResponseBody = T.unpack . T.decodeUtf8 . BL.toStrict . getResponseBody
-
-licenses :: IO [License]
-licenses = do
+getLicenses :: IO [License]
+getLicenses = do
     request <- parseRequest listUrl
     response <- httpLBS request
+
     case eitherDecode (getResponseBody response) of
-        Left err -> do
-            hPutStr stderr ("spdx: failed to parse license database: " ++ err ++ "\n")
-            exitFailure
-        Right (Object obj) ->
-            case parseMaybe (.: "licenses") (Object obj) of
-                Just xs -> pure xs
-                Nothing -> die "spdx: malformed SPDX license database"
-        Right _ ->
-            die "spdx: malformed SPDX license database"
+        Left err ->
+            die ("spdx: failed to parse SPDX database: " ++ err)
+
+        Right result ->
+            pure (licenses result)
 
 search :: String -> IO ()
 search query = do
-    xs <- licenses
+    xs <- getLicenses
+
     let q = map C.toLower query
+
         matches =
             filter
                 (\x ->
@@ -75,15 +78,14 @@ search query = do
                     || q `isInfixOf` map C.toLower (licenseName x))
                 xs
 
-    mapM_ printLicense matches
-
     if null matches
         then die ("spdx: no licenses matching " ++ query)
-        else pure ()
+        else mapM_ printLicense matches
 
 printLicense :: License -> IO ()
 printLicense x =
-    putStrLn (licenseId x ++ "\t" ++ licenseName x)
+    putStrLn $
+        licenseId x ++ "\t" ++ licenseName x
 
 check :: String -> IO ()
 check ident = do
@@ -113,20 +115,14 @@ main = do
     args <- getArgs
 
     case args of
-        ["fetch", ident] -> do
-            result <- try (fetch ident) :: IO (Either IOError String)
-            case result of
-                Left _ -> die ("spdx: license not found: " ++ ident)
-                Right text -> putStr text
+        ["fetch", ident] ->
+            fetch ident >>= putStr
 
         ["search", query] ->
             search query
 
-        ["check", ident] -> do
-            result <- try (fetch ident) :: IO (Either IOError String)
-            case result of
-                Left _ -> die ("spdx: license not found: " ++ ident)
-                Right _ -> check ident
+        ["check", ident] ->
+            check ident
 
         _ ->
             usage
